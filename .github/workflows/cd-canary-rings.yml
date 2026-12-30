@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release tag to promote (e.g. v3.0.0)'
+        description: 'Release tag to promote (e.g. v1.0.0)'
         required: true
         type: string
       canary_error_rate_percent:
@@ -68,25 +68,184 @@ jobs:
           ssh -i ~/.ssh/id_deploy "${VPS_USER}@${VPS_HOST}" "mkdir -p /opt/ticketflow/current"
           scp -i ~/.ssh/id_deploy -r deploy "${VPS_USER}@${VPS_HOST}:/opt/ticketflow/current/"
           ssh -i ~/.ssh/id_deploy "${VPS_USER}@${VPS_HOST}" \
-            "cd /opt/ticketflow/current && chmod +x deploy/scripts/*.sh && ./deploy/scripts/deploy-slot.sh staging '${{ steps.manifest.outputs.release_tag }}' '${{ steps.manifest.outputs.commit_sha }}' '${{ steps.manifest.outputs.api_image }}' '${{ steps.manifest.outputs.web_image }}'"
+            "cd /opt/ticketflow/current && sed -i 's/\r$//' deploy/scripts/*.sh deploy/nginx/*.sh deploy/nginx/*.conf && chmod +x deploy/scripts/*.sh deploy/nginx/*.sh && chmod -R a+rX deploy/config && ./deploy/scripts/deploy-slot.sh staging '${{ steps.manifest.outputs.release_tag }}' '${{ steps.manifest.outputs.commit_sha }}' '${{ steps.manifest.outputs.api_image }}' '${{ steps.manifest.outputs.web_image }}'"
 
-  # =====================================================================
-  # TODO (Milestone 2 — Student Implementation):
-  # Add the 4 Progressive Production Environments & Auto-Rollback Job:
-  #   1. prod-ring-0    (environment: prod-ring-0)
-  #      - Deploy new release to 'canary' slot (127.0.0.1:5002 / 5102)
-  #      - Pass CANARY_ERROR_RATE_PERCENT & SIMULATE_LATENCY_MS if set
-  #      - Keep public weight at 0%, verify Ring 0 via header 'X-Ring: internal'
-  #   2. prod-canary-10 (environment: prod-canary-10, needs: prod-ring-0)
-  #      - Set Nginx canary weight to 10%
-  #      - Run synthetic-traffic.sh (or wait) + analyze-canary-telemetry.sh
-  #      - Write telemetry Markdown table to $GITHUB_STEP_SUMMARY (if: always())
-  #   3. prod-canary-30 (environment: prod-canary-30 with Wait Timer, needs: prod-canary-10)
-  #      - Set Nginx canary weight to 30%
-  #      - Run telemetry analysis gate + summary
-  #   4. prod-ga-100    (environment: prod-ga-100 with Wait Timer, needs: prod-canary-30)
-  #      - Promote 'stable' slot to the new digest, verify healthy, reset weight to 0%
-  #   5. auto-rollback  (needs: [prod-ring-0, prod-canary-10, prod-canary-30])
-  #      - Condition: if: always() && contains(needs.*.result, 'failure')
-  #      - Immediately set Nginx canary weight back to 0% and write incident summary!
-  # =====================================================================
+  prod-ring-0:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [deploy-staging]
+    environment:
+      name: prod-ring-0
+      url: ${{ vars.APP_PUBLIC_URL }}
+    steps:
+      - name: Checkout deployment scripts
+        uses: actions/checkout@v4
+
+      - name: Deploy Canary slot at 0% public weight & verify Ring 0
+        env:
+          VPS_HOST: ${{ vars.VPS_HOST }}
+          VPS_USER: ${{ vars.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ vars.VPS_KNOWN_HOSTS }}
+          APP_PUBLIC_URL: ${{ vars.APP_PUBLIC_URL }}
+          CANARY_ERROR_RATE_PERCENT: ${{ inputs.canary_error_rate_percent || '0' }}
+          SIMULATE_LATENCY_MS: ${{ inputs.simulate_latency_ms || '0' }}
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/id_deploy && chmod 600 ~/.ssh/id_deploy
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          ssh -i ~/.ssh/id_deploy "${VPS_USER}@${VPS_HOST}" "mkdir -p /opt/ticketflow/current"
+          scp -i ~/.ssh/id_deploy -r deploy "${VPS_USER}@${VPS_HOST}:/opt/ticketflow/current/"
+          ssh -i ~/.ssh/id_deploy "${VPS_USER}@${VPS_HOST}" \
+            "cd /opt/ticketflow/current && sed -i 's/\r$//' deploy/scripts/*.sh deploy/nginx/*.sh deploy/nginx/*.conf && chmod +x deploy/scripts/*.sh deploy/nginx/*.sh && chmod -R a+rX deploy/config && CANARY_ERROR_RATE_PERCENT='${CANARY_ERROR_RATE_PERCENT}' SIMULATE_LATENCY_MS='${SIMULATE_LATENCY_MS}' ./deploy/scripts/deploy-slot.sh canary '${{ needs.deploy-staging.outputs.release_tag }}' '${{ needs.deploy-staging.outputs.commit_sha }}' '${{ needs.deploy-staging.outputs.api_image }}' '${{ needs.deploy-staging.outputs.web_image }}' && ./deploy/nginx/render-canary-weight.sh 0"
+          for i in 1 2 3 4 5; do
+            SLOT=$(curl -fsS --max-time 5 -H "X-Ring: internal" "${APP_PUBLIC_URL}/api/version" | jq -r '.slot')
+            echo "Ring-0 probe ${i}/5 -> slot=${SLOT}"
+            if [[ "$SLOT" != "canary" ]]; then
+              echo "ERROR: Ring-0 header did not route to canary (got '${SLOT}')!" >&2
+              exit 1
+            fi
+          done
+
+  prod-canary-10:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [deploy-staging, prod-ring-0]
+    environment:
+      name: prod-canary-10
+      url: ${{ vars.APP_PUBLIC_URL }}
+    steps:
+      - name: Shift 10% sticky traffic & run telemetry gate
+        id: telemetry
+        env:
+          VPS_HOST: ${{ vars.VPS_HOST }}
+          VPS_USER: ${{ vars.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ vars.VPS_KNOWN_HOSTS }}
+          APP_PUBLIC_URL: ${{ vars.APP_PUBLIC_URL }}
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/id_deploy && chmod 600 ~/.ssh/id_deploy
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          ssh -i ~/.ssh/id_deploy "${VPS_USER}@${VPS_HOST}" "
+            set -euo pipefail
+            cd /opt/ticketflow/current
+            SINCE_ISO=\$(date -u +\"%Y-%m-%dT%H:%M:%SZ\")
+            ./deploy/nginx/render-canary-weight.sh 10
+            ./deploy/scripts/synthetic-traffic.sh '${APP_PUBLIC_URL}' 300
+            ./deploy/scripts/analyze-canary-telemetry.sh /var/log/nginx/ticketflow-telemetry.log 2.0 20 \"\$SINCE_ISO\"
+          " | tee telemetry-10.md
+
+      - name: Publish 10% telemetry summary
+        if: always()
+        run: |
+          echo "## Stage: prod-canary-10" >> "$GITHUB_STEP_SUMMARY"
+          if [[ -f telemetry-10.md ]]; then
+            cat telemetry-10.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No telemetry report file was produced." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  prod-canary-30:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [deploy-staging, prod-canary-10]
+    environment:
+      name: prod-canary-30
+      url: ${{ vars.APP_PUBLIC_URL }}
+    steps:
+      - name: Shift 30% sticky traffic & run telemetry gate
+        id: telemetry
+        env:
+          VPS_HOST: ${{ vars.VPS_HOST }}
+          VPS_USER: ${{ vars.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ vars.VPS_KNOWN_HOSTS }}
+          APP_PUBLIC_URL: ${{ vars.APP_PUBLIC_URL }}
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/id_deploy && chmod 600 ~/.ssh/id_deploy
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          ssh -i ~/.ssh/id_deploy "${VPS_USER}@${VPS_HOST}" "
+            set -euo pipefail
+            cd /opt/ticketflow/current
+            SINCE_ISO=\$(date -u +\"%Y-%m-%dT%H:%M:%SZ\")
+            ./deploy/nginx/render-canary-weight.sh 30
+            ./deploy/scripts/synthetic-traffic.sh '${APP_PUBLIC_URL}' 150
+            ./deploy/scripts/analyze-canary-telemetry.sh /var/log/nginx/ticketflow-telemetry.log 2.0 20 \"\$SINCE_ISO\"
+          " | tee telemetry-30.md
+
+      - name: Publish 30% telemetry summary
+        if: always()
+        run: |
+          echo "## Stage: prod-canary-30" >> "$GITHUB_STEP_SUMMARY"
+          if [[ -f telemetry-30.md ]]; then
+            cat telemetry-30.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No telemetry report file was produced." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  prod-ga-100:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [deploy-staging, prod-canary-30]
+    environment:
+      name: prod-ga-100
+      url: ${{ vars.APP_PUBLIC_URL }}
+    steps:
+      - name: Promote stable slot & reset canary weight to 0%
+        env:
+          VPS_HOST: ${{ vars.VPS_HOST }}
+          VPS_USER: ${{ vars.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ vars.VPS_KNOWN_HOSTS }}
+          APP_PUBLIC_URL: ${{ vars.APP_PUBLIC_URL }}
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/id_deploy && chmod 600 ~/.ssh/id_deploy
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          ssh -i ~/.ssh/id_deploy "${VPS_USER}@${VPS_HOST}" \
+            "cd /opt/ticketflow/current && CANARY_ERROR_RATE_PERCENT=0 SIMULATE_LATENCY_MS=0 ./deploy/scripts/deploy-slot.sh stable '${{ needs.deploy-staging.outputs.release_tag }}' '${{ needs.deploy-staging.outputs.commit_sha }}' '${{ needs.deploy-staging.outputs.api_image }}' '${{ needs.deploy-staging.outputs.web_image }}' && ./deploy/nginx/render-canary-weight.sh 0"
+          curl -fsS --max-time 5 "${APP_PUBLIC_URL}/api/version" | tee ga-version.json
+          echo "## Stage: prod-ga-100 (Promoted & Weight Reset to 0%)" >> "$GITHUB_STEP_SUMMARY"
+          echo "\`\`\`json" >> "$GITHUB_STEP_SUMMARY"
+          cat ga-version.json >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "\`\`\`" >> "$GITHUB_STEP_SUMMARY"
+
+  auto-rollback:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [prod-ring-0, prod-canary-10, prod-canary-30]
+    if: always() && contains(needs.*.result, 'failure')
+    environment:
+      name: prod-ring-0
+      url: ${{ vars.APP_PUBLIC_URL }}
+    steps:
+      - name: Reset Nginx canary weight to 0% immediately
+        env:
+          VPS_HOST: ${{ vars.VPS_HOST }}
+          VPS_USER: ${{ vars.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ vars.VPS_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/id_deploy && chmod 600 ~/.ssh/id_deploy
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          ssh -i ~/.ssh/id_deploy "${VPS_USER}@${VPS_HOST}" \
+            "cd /opt/ticketflow/current && ./deploy/nginx/render-canary-weight.sh 0"
+
+      - name: Write Auto-Rollback Incident Summary
+        if: always()
+        run: |
+          cat <<EOF >> "$GITHUB_STEP_SUMMARY"
+          ## AUTO-ROLLBACK EXECUTED
+
+          - **Trigger:** Canary pipeline stage failure detected (\`needs.*.result\` contained \`failure\`).
+          - **Stage Results:**
+            - \`prod-ring-0\`: \`${{ needs.prod-ring-0.result }}\`
+            - \`prod-canary-10\`: \`${{ needs.prod-canary-10.result }}\`
+            - \`prod-canary-30\`: \`${{ needs.prod-canary-30.result }}\`
+          - **Mitigation:** Nginx Canary weight immediately reset to **0%** (100% public traffic routed back to \`stable\`).
+          - **Timestamp (UTC):** \`$(date -u +"%Y-%m-%dT%H:%M:%SZ")\`
+          EOF

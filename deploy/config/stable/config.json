@@ -1,0 +1,5 @@
+{
+  "environment": "production",
+  "slot": "stable",
+  "bannerText": "Production VPS — Stable Release"
+}

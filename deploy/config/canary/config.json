@@ -1,0 +1,5 @@
+{
+  "environment": "production",
+  "slot": "canary",
+  "bannerText": "Production VPS — Canary Preview Ring"
+}

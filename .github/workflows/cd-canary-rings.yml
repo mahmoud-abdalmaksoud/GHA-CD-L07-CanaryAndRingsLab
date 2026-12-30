@@ -1,0 +1,92 @@
+name: CD — Progressive Canary & Ring-Based Delivery
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag to promote (e.g. v3.0.0)'
+        required: true
+        type: string
+      canary_error_rate_percent:
+        description: 'Optional fault injection % for Canary experiments (0 = healthy, 25 = broken canary)'
+        required: false
+        default: '0'
+        type: string
+      simulate_latency_ms:
+        description: 'Optional latency injection in ms for Canary experiments'
+        required: false
+        default: '0'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cd-canary-production
+  cancel-in-progress: false
+
+jobs:
+  deploy-staging:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: staging
+      url: ${{ vars.APP_PUBLIC_URL }}
+    outputs:
+      release_tag: ${{ steps.manifest.outputs.release_tag }}
+      commit_sha: ${{ steps.manifest.outputs.commit_sha }}
+      api_image: ${{ steps.manifest.outputs.api_image }}
+      web_image: ${{ steps.manifest.outputs.web_image }}
+    steps:
+      - name: Checkout deployment scripts
+        uses: actions/checkout@v4
+
+      - name: Download release-manifest.json
+        id: manifest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ inputs.release_tag || github.event.release.tag_name }}"
+          gh release download "$TAG" -p "release-manifest.json" --clobber
+          echo "release_tag=$(jq -r '.version' release-manifest.json)" >> "$GITHUB_OUTPUT"
+          echo "commit_sha=$(jq -r '.commitSha' release-manifest.json)" >> "$GITHUB_OUTPUT"
+          echo "api_image=$(jq -r '.apiImage' release-manifest.json)" >> "$GITHUB_OUTPUT"
+          echo "web_image=$(jq -r '.webImage' release-manifest.json)" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy & verify on Staging VPS
+        env:
+          VPS_HOST: ${{ vars.VPS_HOST }}
+          VPS_USER: ${{ vars.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ vars.VPS_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/id_deploy && chmod 600 ~/.ssh/id_deploy
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          ssh -i ~/.ssh/id_deploy "${VPS_USER}@${VPS_HOST}" "mkdir -p /opt/ticketflow/current"
+          scp -i ~/.ssh/id_deploy -r deploy "${VPS_USER}@${VPS_HOST}:/opt/ticketflow/current/"
+          ssh -i ~/.ssh/id_deploy "${VPS_USER}@${VPS_HOST}" \
+            "cd /opt/ticketflow/current && chmod +x deploy/scripts/*.sh && ./deploy/scripts/deploy-slot.sh staging '${{ steps.manifest.outputs.release_tag }}' '${{ steps.manifest.outputs.commit_sha }}' '${{ steps.manifest.outputs.api_image }}' '${{ steps.manifest.outputs.web_image }}'"
+
+  # =====================================================================
+  # TODO (Milestone 2 — Student Implementation):
+  # Add the 4 Progressive Production Environments & Auto-Rollback Job:
+  #   1. prod-ring-0    (environment: prod-ring-0)
+  #      - Deploy new release to 'canary' slot (127.0.0.1:5002 / 5102)
+  #      - Pass CANARY_ERROR_RATE_PERCENT & SIMULATE_LATENCY_MS if set
+  #      - Keep public weight at 0%, verify Ring 0 via header 'X-Ring: internal'
+  #   2. prod-canary-10 (environment: prod-canary-10, needs: prod-ring-0)
+  #      - Set Nginx canary weight to 10%
+  #      - Run synthetic-traffic.sh (or wait) + analyze-canary-telemetry.sh
+  #      - Write telemetry Markdown table to $GITHUB_STEP_SUMMARY (if: always())
+  #   3. prod-canary-30 (environment: prod-canary-30 with Wait Timer, needs: prod-canary-10)
+  #      - Set Nginx canary weight to 30%
+  #      - Run telemetry analysis gate + summary
+  #   4. prod-ga-100    (environment: prod-ga-100 with Wait Timer, needs: prod-canary-30)
+  #      - Promote 'stable' slot to the new digest, verify healthy, reset weight to 0%
+  #   5. auto-rollback  (needs: [prod-ring-0, prod-canary-10, prod-canary-30])
+  #      - Condition: if: always() && contains(needs.*.result, 'failure')
+  #      - Immediately set Nginx canary weight back to 0% and write incident summary!
+  # =====================================================================

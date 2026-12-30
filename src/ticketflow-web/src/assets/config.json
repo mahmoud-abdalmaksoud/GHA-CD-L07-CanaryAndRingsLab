@@ -1,0 +1,5 @@
+{
+  "environment": "local",
+  "slot": "stable",
+  "bannerText": "Local development baseline"
+}

@@ -1,0 +1,5 @@
+{
+  "environment": "staging",
+  "slot": "staging",
+  "bannerText": "Staging VPS — Pre-production validation environment"
+}
